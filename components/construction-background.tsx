@@ -9,7 +9,8 @@ import {
   useTransform,
   type MotionValue,
 } from 'framer-motion'
-import { type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { cn } from '@/lib/utils'
 
 /**
  * A group that fades, slides and gently grows into view as scroll progress
@@ -52,6 +53,8 @@ const BUILD_X = 545
 const BUILD_W = 350
 const COLS = [560, 662, 764, 866]
 
+const VIDEO_SRC = '/construction-progress.mp4'
+
 export function ConstructionBackground() {
   const reduce = useReducedMotion()
   const { scrollYProgress } = useScroll()
@@ -66,6 +69,120 @@ export function ConstructionBackground() {
   // Respect reduced-motion: pin to the finished tower, no scrubbing.
   const finished = useMotionValue(1)
   const p = reduce ? finished : smooth
+
+  // The video tracks the raw scroll 1:1 (no easing) so it follows the finger
+  // or wheel with zero lag. The seek queue in the scrub loop already throttles
+  // currentTime updates, so there is no jitter risk. Reduced-motion stays
+  // pinned to the finished frame.
+  const videoP = reduce ? finished : scrollYProgress
+
+  // --- Scroll-driven construction video -----------------------------------
+  // The video is paused; scrolling scrubs currentTime along the smooth
+  // progress value, so the building rises as you scroll down and reverses
+  // when you scroll back up. No React state is touched per frame.
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const [videoState, setVideoState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const revealedRef = useRef(false)
+
+  const handleVideoReady = useCallback(() => {
+    // Only act the first time. canplay/loadedmetadata can re-fire after each
+    // seek (readyState drops then climbs), and resetting currentTime to 0 on
+    // every one of those would snap the construction back to the start.
+    if (revealedRef.current) return
+    const video = videoRef.current
+    if (!video) return
+    revealedRef.current = true
+    video.pause()
+    setVideoState('ready')
+  }, [])
+
+  const handleVideoError = useCallback(() => setVideoState('error'), [])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    let raf = 0
+    let reversing = false
+    let releaseTimer: ReturnType<typeof setTimeout> | undefined
+
+    // Chrome rejects negative playbackRate, so the video can only move forward
+    // by real playback (true 60Hz frame output) and backward by serialized
+    // seeks aimed straight at the target.
+    const DEADBAND = 0.02 // hold zone while the target is essentially reached
+    const REVERSE_BAND = 0.08 // past this gap we start stepping backward
+
+    const finishReverse = () => {
+      reversing = false
+      if (releaseTimer) clearTimeout(releaseTimer)
+      releaseTimer = undefined
+      video.removeEventListener('seeked', finishReverse)
+    }
+
+    // The rAF loop pauses when the tab is hidden, but a paused-driven video
+    // that was mid-play would keep running; freeze it so it never drifts.
+    const onVisibility = () => {
+      if (document.hidden && !video.paused) video.pause()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
+    const tick = () => {
+      // Wait until metadata is available before seeking. Readiness is also
+      // detected here (not only via onLoadedMetadata) so the video appears
+      // even if that event is missed during hydration.
+      const duration = video.duration
+      if (duration > 0 && Number.isFinite(duration)) {
+        if (!revealedRef.current && video.readyState >= 1) {
+          revealedRef.current = true
+          video.pause()
+          video.playbackRate = 1
+          // Reduced motion is pinned to the finished frame immediately.
+          if (reduce) video.currentTime = duration
+          setVideoState('ready')
+        }
+        const target = Math.min(Math.max(videoP.get(), 0), 1) * duration
+        const delta = target - video.currentTime
+
+        if (delta > DEADBAND) {
+          // Scrolling down: play toward the target at a rate matched to how
+          // far ahead it is. Real playback renders every display frame (60Hz),
+          // which paused seeking can never match. A proportional controller
+          // eases the rate up and back down so it settles exactly on target.
+          if (reversing) finishReverse()
+          video.playbackRate = Math.min(4, Math.max(0.2, delta * 8))
+          if (video.paused) video.play().catch(() => {})
+        } else if (delta < -REVERSE_BAND) {
+          // Scrolling up: negative playback is unsupported, so pause and seek
+          // straight to the newest target — one seek at a time, released by
+          // seeked or a 100ms floor.
+          video.playbackRate = 1
+          if (!video.paused) video.pause()
+          if (!reversing) {
+            reversing = true
+            video.currentTime = target
+            video.addEventListener('seeked', finishReverse, { once: true })
+            releaseTimer = setTimeout(finishReverse, 100)
+          }
+        } else {
+          // At the target: hold the frame, snapping any tiny drift. The
+          // asymmetric band (0.02/-0.05) stops the play/step boundary from
+          // chattering back and forth.
+          if (reversing) finishReverse()
+          video.playbackRate = 1
+          if (!video.paused) video.pause()
+          if (Math.abs(delta) > 0.005) video.currentTime = target
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(raf)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (releaseTimer) clearTimeout(releaseTimer)
+      video.removeEventListener('seeked', finishReverse)
+      if (!video.paused) video.pause()
+    }
+  }, [videoP, reduce])
 
   // Sky warms and brightens as the build completes
   const skyTop = useTransform(
@@ -369,6 +486,24 @@ export function ConstructionBackground() {
           </motion.g>
         </motion.g>
       </svg>
+
+      {/* Cinematic construction video. Paused and scrub-driven by scroll —
+          the SVG scene above stays as the poster/fallback while it loads. */}
+      <video
+        ref={videoRef}
+        className={cn(
+          'absolute inset-0 h-full w-full object-cover transition-opacity duration-700',
+          videoState === 'ready' ? 'opacity-100' : 'opacity-0',
+        )}
+        src={VIDEO_SRC}
+        muted
+        playsInline
+        preload="auto"
+        disablePictureInPicture
+        onLoadedMetadata={handleVideoReady}
+        onCanPlay={handleVideoReady}
+        onError={handleVideoError}
+      />
 
       {/* Soft readability veil so page copy stays legible over the scene.
           Stronger on small screens where text sits directly over the art. */}
